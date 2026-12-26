@@ -33,38 +33,55 @@ func (t *tags[T]) add(e *entry[T]) {
 	}
 }
 
-func (t *tags[T]) dropTagIfNoOtherEntriesExist(tag uint64) {
-	entries := t.getEntriesWithTags(tag)
-
+// removeEntry detaches e from every tag it is registered with. It only takes
+// the tags write lock and never acquires an entry lock, so it is safe to call
+// while the caller already holds e.rw (for example during expiry cleanup).
+func (t *tags[T]) removeEntry(e *entry[T]) {
 	t.rw.Lock()
 	defer t.rw.Unlock()
-	if len(entries) == 0 {
-		t.pairs[tag] = nil
-		delete(t.pairs, tag)
+
+	if e == nil {
+		return
+	}
+	for _, tag := range e.tags {
+		entries, ok := t.pairs[tag]
+		if !ok {
+			continue
+		}
+		delete(entries, e.key)
+		if len(entries) == 0 {
+			delete(t.pairs, tag)
+		}
 	}
 }
 
 func (t *tags[T]) getEntriesWithTags(tags ...uint64) entrySlice[T] {
-
+	// Snapshot the entries under the tags lock and release it before taking
+	// entry locks. Holding the tags read lock across entry locks would invert
+	// the entry -> tags lock order used by removeEntry and could deadlock
+	// against expiry cleanup.
 	t.rw.RLock()
-	defer t.rw.RUnlock()
-
-	var results entrySlice[T]
+	candidates := make(entrySlice[T], 0)
 	for _, tag := range tags {
 		entries, ok := t.pairs[tag]
 		if !ok {
 			continue
 		}
 		for _, e := range entries {
-			if e == nil {
-				continue
+			if e != nil {
+				candidates = append(candidates, e)
 			}
-			e.rw.RLock()
-			if !e.deleted {
-				results = append(results, e)
-			}
-			e.rw.RUnlock()
 		}
+	}
+	t.rw.RUnlock()
+
+	var results entrySlice[T]
+	for _, e := range candidates {
+		e.rw.RLock()
+		if !e.deleted {
+			results = append(results, e)
+		}
+		e.rw.RUnlock()
 	}
 	return results
 }

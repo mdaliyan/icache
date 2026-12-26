@@ -107,6 +107,84 @@ func TestDrop(t *testing.T) {
 	})
 }
 
+func TestTaggedEntryExpiryCleanup(t *testing.T) {
+
+	t.Run("expired tagged entry is removed by the scan", func(t *testing.T) {
+		p := NewPot[item](WithTTL(time.Second))
+		defer func() { _ = p.Close() }()
+
+		const tag = "expiring-tag"
+		p.Set(item1.ID, item1, tag)
+		assertIsTrue(t, p.Exists(item1.ID), "tagged entry must exist before expiry")
+
+		entries, err := p.GetByTag(tag)
+		assertNoError(t, err)
+		assertEqual(t, 1, len(entries))
+
+		// Run the same cleanup routine the background ticker triggers, but
+		// with a timestamp far in the future so the test does not have to wait
+		// for the real TTL. This path holds the entry write lock while
+		// cleaning up its tags and used to deadlock on a reentrant RLock.
+		p.(*pot[item]).dropExpiredEntries(time.Now().Add(time.Hour))
+
+		assertIsFalse(t, p.Exists(item1.ID), "expired tagged entry must be gone")
+		assertEqual(t, 0, p.Len(), "expired entry must be removed from the pot")
+
+		entries, err = p.GetByTag(tag)
+		assertError(t, err, "tag must be removed once its last entry expires")
+		assertEqual(t, 0, len(entries))
+	})
+
+	t.Run("other entries sharing the tag survive", func(t *testing.T) {
+		p := NewPot[item](WithTTL(time.Minute))
+		defer func() { _ = p.Close() }()
+
+		const tag = "shared-tag"
+		p.Set(item1.ID, item1, tag)
+		p.Set(item2.ID, item2, tag)
+
+		// Force only item1 to be expired while item2 stays valid.
+		k, shard := keyGen(item1.ID)
+		e, ok := p.(*pot[item]).shards[shard].GetEntry(k)
+		assertIsTrue(t, ok)
+		e.rw.Lock()
+		e.expiresAt = time.Now().Add(-time.Second).UnixNano()
+		e.rw.Unlock()
+
+		p.(*pot[item]).dropExpiredEntries(time.Now())
+
+		assertIsFalse(t, p.Exists(item1.ID), "expired entry must be gone")
+		assertIsTrue(t, p.Exists(item2.ID), "other entry must remain")
+
+		entries, err := p.GetByTag(tag)
+		assertNoError(t, err, "tag must remain while another entry exists")
+		assertEqual(t, 1, len(entries), "only the non-expired entry must be returned")
+		assertEqual(t, item2, entries[0])
+	})
+
+	t.Run("background ticker removes expired tagged entry", func(t *testing.T) {
+		p := NewPot[item](WithTTL(time.Second))
+		defer func() { _ = p.Close() }()
+
+		const tag = "ticker-tag"
+		p.Set(item1.ID, item1, tag)
+		assertIsTrue(t, p.Exists(item1.ID))
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if !p.Exists(item1.ID) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		assertIsFalse(t, p.Exists(item1.ID), "ticker scan must remove the expired entry")
+		entries, err := p.GetByTag(tag)
+		assertError(t, err, "tag must be empty after ticker cleanup")
+		assertEqual(t, 0, len(entries))
+	})
+}
+
 func TestWithTTLOption(t *testing.T) {
 
 	t.Run("initiation", func(t *testing.T) {

@@ -190,8 +190,9 @@ func (p *pot[T]) dropExpiredEntries(at time.Time) {
 
 func (p *pot[T]) dropEntry(e *entry[T]) {
 	e.deleted = true
-	for _, tag := range e.tags {
-		p.tags.dropTagIfNoOtherEntriesExist(tag)
-	}
+	// removeEntry only acquires the tags lock and must not call
+	// getEntriesWithTags here: expiry cleanup holds e.rw.Lock, and
+	// getEntriesWithTags would try to RLock the same entry again.
+	p.tags.removeEntry(e)
 	p.shards[e.shard].DropEntry(e.key)
 }
